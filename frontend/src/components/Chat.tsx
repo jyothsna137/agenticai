@@ -91,12 +91,12 @@ export default function Chat() {
     [],
   );
 
-  const send = async () => {
-    const text = input.trim();
+  const send = async (suggested?: string) => {
+    const text = (suggested ?? input).trim();
     if (!text || streaming) return;
 
     setError(null);
-    setInput("");
+    if (suggested === undefined) setInput(""); // keep any draft when a chip is clicked
     stickToBottom.current = true;
 
     let id = activeId;
@@ -128,16 +128,22 @@ export default function Chat() {
     abortRef.current = controller;
     setStreaming(true);
 
-    const appendToken = (token: string) =>
+    const updateLast = (fn: (m: ChatMessage) => ChatMessage) =>
       updateConversation(convoId, (c) => {
         const msgs = c.messages.slice();
-        const last = msgs[msgs.length - 1];
-        msgs[msgs.length - 1] = { ...last, content: last.content + token };
+        msgs[msgs.length - 1] = fn(msgs[msgs.length - 1]);
         return { ...c, messages: msgs };
       });
 
     try {
-      await streamAsk(history, appendToken, controller.signal);
+      await streamAsk(
+        history,
+        {
+          onAnswer: (token) => updateLast((m) => ({ ...m, content: m.content + token })),
+          onFollowUps: (questions) => updateLast((m) => ({ ...m, followUps: questions })),
+        },
+        controller.signal,
+      );
     } catch (e) {
       if ((e as Error).name !== "AbortError") {
         setError((e as Error).message || "Something went wrong.");
@@ -319,6 +325,8 @@ export default function Chat() {
                     key={i}
                     message={m}
                     pending={streaming && i === messages.length - 1 && m.role === "assistant"}
+                    // Suggestions only make sense under the latest reply.
+                    onFollowUp={!streaming && i === messages.length - 1 ? send : undefined}
                   />
                 ))}
                 {error && (
@@ -341,7 +349,15 @@ export default function Chat() {
   );
 }
 
-function MessageRow({ message, pending }: { message: ChatMessage; pending: boolean }) {
+function MessageRow({
+  message,
+  pending,
+  onFollowUp,
+}: {
+  message: ChatMessage;
+  pending: boolean;
+  onFollowUp?: (question: string) => void;
+}) {
   const [copied, setCopied] = useState(false);
 
   if (message.role === "user") {
@@ -381,6 +397,19 @@ function MessageRow({ message, pending }: { message: ChatMessage; pending: boole
         >
           {copied ? "Copied" : "Copy"}
         </button>
+      )}
+      {onFollowUp && message.followUps && message.followUps.length > 0 && (
+        <div className="mt-3 flex flex-col items-start gap-2" aria-label="Suggested follow-up questions">
+          {message.followUps.map((q) => (
+            <button
+              key={q}
+              onClick={() => onFollowUp(q)}
+              className="rounded-2xl border border-white/15 px-3.5 py-1.5 text-left text-sm text-neutral-200 hover:bg-white/10"
+            >
+              {q}
+            </button>
+          ))}
+        </div>
       )}
     </div>
   );

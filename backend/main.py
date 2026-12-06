@@ -15,7 +15,8 @@ from openai import (
     OpenAIError,
     RateLimitError,
 )
-from pydantic import BaseModel, Field, model_validator
+import jiter
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 load_dotenv()
 
@@ -102,6 +103,79 @@ class AskRequest(BaseModel):
         return self
 
 
+# --- Structured output: the schema the model must fill -----------------------
+# Sent to OpenAI as a strict JSON schema, so the reply is guaranteed to be JSON
+# of this shape. `answer` comes first so it streams before the follow-ups.
+class AskResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # strict mode needs additionalProperties: false
+
+    answer: str = Field(description="The full reply to the user's latest message, in Markdown.")
+    follow_up_questions: list[str] = Field(
+        description="Exactly 3 short follow-up questions the user might ask next, "
+        "written from the user's point of view."
+    )
+
+
+ASK_RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "AskResponse",
+        "strict": True,
+        "schema": AskResponse.model_json_schema(),
+    },
+}
+
+
+# --- Stream events: what /ask sends to the client, one JSON object per line ---
+class AnswerDeltaEvent(BaseModel):
+    type: Literal["answer_delta"] = "answer_delta"
+    text: str
+
+
+class FollowUpsEvent(BaseModel):
+    type: Literal["follow_ups"] = "follow_ups"
+    questions: list[str]
+
+
+class DoneEvent(BaseModel):
+    type: Literal["done"] = "done"
+    response: AskResponse
+
+
+class ErrorEvent(BaseModel):
+    type: Literal["error"] = "error"
+    message: str
+
+
+def ndjson(event: BaseModel) -> str:
+    return event.model_dump_json() + "\n"
+
+
+class AnswerParser:
+    """Collects the raw JSON the model streams and extracts new `answer` text.
+
+    Mid-stream the JSON is incomplete (e.g. `{"answer": "Hel`), so it is parsed
+    in partial mode, which keeps the unfinished string.
+    """
+
+    def __init__(self) -> None:
+        self.raw = ""
+        self.sent = ""  # answer text already handed out
+
+    def feed(self, text: str) -> str:
+        self.raw += text
+        try:
+            partial = jiter.from_json(self.raw.encode(), partial_mode="trailing-strings")
+        except ValueError:
+            return ""
+        answer = partial.get("answer") if isinstance(partial, dict) else None
+        if not isinstance(answer, str) or not answer.startswith(self.sent):
+            return ""
+        new_text = answer[len(self.sent):]
+        self.sent = answer
+        return new_text
+
+
 @app.get("/")
 def hello():
     return {"message": "Hello, world!"}
@@ -114,7 +188,14 @@ def health():
 
 @app.post("/ask")
 async def ask(req: AskRequest):
-    """Stream the model's reply as plain text chunks."""
+    """Stream a structured reply (AskResponse) as newline-delimited JSON events.
+
+    Events, one JSON object per line:
+      {"type": "answer_delta", "text": "..."}       many, as the answer streams
+      {"type": "follow_ups", "questions": [...]}    once, after the answer
+      {"type": "done", "response": {...AskResponse}} once, the validated result
+      {"type": "error", "message": "..."}           instead of the above, on failure
+    """
     client = get_client()
     messages = [{"role": "system", "content": SYSTEM_PROMPT}] + [
         m.model_dump() for m in req.messages
@@ -124,20 +205,40 @@ async def ask(req: AskRequest):
         "model": req.model or OPENAI_MODEL,
         "messages": messages,
         "max_completion_tokens": MAX_COMPLETION_TOKENS,
+        "response_format": ASK_RESPONSE_FORMAT,
         "stream": True,
     }
 
+    class Reply:
+        def __init__(self) -> None:
+            self.parser = AnswerParser()
+            self.refusal = ""
+            self.finish_reason: str | None = None
+
+        def feed(self, chunk) -> str:
+            """Record one chunk; return any new answer text it produced."""
+            if not chunk.choices:
+                return ""
+            choice = chunk.choices[0]
+            if choice.finish_reason:
+                self.finish_reason = choice.finish_reason
+            if getattr(choice.delta, "refusal", None):
+                self.refusal += choice.delta.refusal
+            text = _delta_text(chunk)
+            return self.parser.feed(text) if text else ""
+
     async def start_stream():
-        """Open the stream, retrying only while no reply text has been produced."""
+        """Open the stream, retrying only while no answer text has been produced."""
         last_error: OpenAIError | None = None
         for attempt in range(OPENAI_MAX_RETRIES + 1):
+            reply = Reply()
             try:
                 stream = await client.chat.completions.create(**create_kwargs)
                 async for chunk in stream:
-                    text = _delta_text(chunk)
+                    text = reply.feed(chunk)
                     if text:
-                        return stream, text
-                return stream, ""
+                        return stream, reply, text
+                return stream, reply, ""
             except OpenAIError as e:
                 last_error = e
                 if attempt >= OPENAI_MAX_RETRIES or not _retryable(e):
@@ -145,22 +246,46 @@ async def ask(req: AskRequest):
                 await asyncio.sleep(_retry_delay(e, attempt))
         raise HTTPException(status_code=502, detail=f"OpenAI error: {last_error}")
 
-    stream, first = await start_stream()
+    stream, reply, first = await start_stream()
 
     async def generate():
         if first:
-            yield first
+            yield ndjson(AnswerDeltaEvent(text=first))
         try:
             async for chunk in stream:
-                text = _delta_text(chunk)
+                text = reply.feed(chunk)
                 if text:
-                    yield text
+                    yield ndjson(AnswerDeltaEvent(text=text))
         except OpenAIError as e:
             # Text is already on the wire, so this can only be reported inline.
-            yield f"\n\n[Error: {e}]"
+            yield ndjson(ErrorEvent(message=f"OpenAI error: {e}"))
+            return
+
+        if reply.refusal:
+            yield ndjson(ErrorEvent(message=f"The model declined: {reply.refusal}"))
+            return
+        if reply.finish_reason == "length":
+            yield ndjson(ErrorEvent(
+                message="The reply was cut off at MAX_COMPLETION_TOKENS before it finished."
+            ))
+            return
+
+        # Validate the complete JSON against the Pydantic model.
+        try:
+            result = AskResponse.model_validate_json(reply.parser.raw)
+        except ValidationError as e:
+            yield ndjson(ErrorEvent(message=f"The model's reply did not match the schema: {e}"))
+            return
+
+        # Flush any answer text the partial parser had not released yet.
+        if result.answer.startswith(reply.parser.sent) and len(result.answer) > len(reply.parser.sent):
+            yield ndjson(AnswerDeltaEvent(text=result.answer[len(reply.parser.sent):]))
+        result.follow_up_questions = result.follow_up_questions[:3]
+        yield ndjson(FollowUpsEvent(questions=result.follow_up_questions))
+        yield ndjson(DoneEvent(response=result))
 
     return StreamingResponse(
         generate(),
-        media_type="text/plain; charset=utf-8",
+        media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
