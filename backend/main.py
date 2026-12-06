@@ -36,6 +36,43 @@ OPENAI_MAX_RETRIES = int(os.getenv("OPENAI_MAX_RETRIES", "2"))
 OPENAI_RETRY_BASE_SECONDS = float(os.getenv("OPENAI_RETRY_BASE_SECONDS", "0.5"))
 OPENAI_RETRY_MAX_SECONDS = float(os.getenv("OPENAI_RETRY_MAX_SECONDS", "8"))
 
+# USD per 1M tokens: (input, cached input, output). Standard (non-batch) rates.
+# Check https://developers.openai.com/api/docs/pricing when prices change.
+MODEL_PRICES_PER_1M: dict[str, tuple[float, float, float]] = {
+    "gpt-4o-mini": (0.15, 0.075, 0.60),
+}
+# Optional overrides for OPENAI_MODEL, e.g. when using a model not listed above.
+if os.getenv("OPENAI_INPUT_USD_PER_1M") and os.getenv("OPENAI_OUTPUT_USD_PER_1M"):
+    _input = float(os.environ["OPENAI_INPUT_USD_PER_1M"])
+    MODEL_PRICES_PER_1M[OPENAI_MODEL] = (
+        _input,
+        float(os.getenv("OPENAI_CACHED_INPUT_USD_PER_1M", _input)),
+        float(os.environ["OPENAI_OUTPUT_USD_PER_1M"]),
+    )
+
+
+def _price_for(model: str) -> tuple[float, float, float] | None:
+    """Prices for a model id, matching dated snapshots like gpt-4o-mini-2024-07-18."""
+    if model in MODEL_PRICES_PER_1M:
+        return MODEL_PRICES_PER_1M[model]
+    matches = [k for k in MODEL_PRICES_PER_1M if model.startswith(k + "-")]
+    return MODEL_PRICES_PER_1M[max(matches, key=len)] if matches else None
+
+
+def cost_usd(model: str, usage) -> float | None:
+    """Estimated cost of one call from its token usage; None if the model has no price."""
+    prices = _price_for(model)
+    if usage is None or prices is None:
+        return None
+    input_price, cached_price, output_price = prices
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached = (getattr(details, "cached_tokens", None) or 0) if details else 0
+    uncached = usage.prompt_tokens - cached
+    total = (
+        uncached * input_price + cached * cached_price + usage.completion_tokens * output_price
+    ) / 1_000_000
+    return round(total, 8)
+
 app = FastAPI(title="Chat API")
 app.add_middleware(
     CORSMiddleware,
@@ -94,6 +131,11 @@ class Message(BaseModel):
 class AskRequest(BaseModel):
     messages: list[Message] = Field(min_length=1, max_length=MAX_MESSAGES)
     model: str | None = Field(default=None, max_length=64)
+    stream: bool = Field(
+        default=True,
+        description="true: NDJSON event stream (used by the chat UI). "
+        "false: one JSON object (AskResult) once the reply is complete.",
+    )
 
     @model_validator(mode="after")
     def cap_total_chars(self):
@@ -140,6 +182,23 @@ class FollowUpsEvent(BaseModel):
 class DoneEvent(BaseModel):
     type: Literal["done"] = "done"
     response: AskResponse
+    tokens_used: int | None = Field(description="Prompt + completion tokens for this call.")
+    cost_usd: float | None = Field(description="Estimated cost of this call in USD.")
+
+
+class AskResult(BaseModel):
+    """The non-streaming /ask response (`"stream": false`)."""
+
+    answer: str
+    follow_up_questions: list[str]
+    model: str
+    tokens_used: int = Field(description="Prompt + completion tokens for this call.")
+    prompt_tokens: int
+    completion_tokens: int
+    cost_usd: float | None = Field(
+        description="Estimated cost in USD from the model's per-token price; "
+        "null if no price is configured for the model."
+    )
 
 
 class ErrorEvent(BaseModel):
@@ -186,19 +245,58 @@ def health():
     return {"status": "ok"}
 
 
-@app.post("/ask")
-async def ask(req: AskRequest):
-    """Stream a structured reply (AskResponse) as newline-delimited JSON events.
+async def _ask_once(client: AsyncOpenAI, create_kwargs: dict) -> AskResult:
+    """Non-streaming call with the same retry policy as the stream."""
+    last_error: OpenAIError | None = None
+    for attempt in range(OPENAI_MAX_RETRIES + 1):
+        try:
+            completion = await client.chat.completions.create(**create_kwargs)
+            break
+        except OpenAIError as e:
+            last_error = e
+            if attempt >= OPENAI_MAX_RETRIES or not _retryable(e):
+                raise HTTPException(status_code=502, detail=f"OpenAI error: {last_error}")
+            await asyncio.sleep(_retry_delay(e, attempt))
 
-    Events, one JSON object per line:
+    choice = completion.choices[0]
+    if getattr(choice.message, "refusal", None):
+        raise HTTPException(status_code=502, detail=f"The model declined: {choice.message.refusal}")
+    if choice.finish_reason == "length":
+        raise HTTPException(
+            status_code=502,
+            detail="The reply was cut off at MAX_COMPLETION_TOKENS before it finished.",
+        )
+    try:
+        parsed = AskResponse.model_validate_json(choice.message.content or "")
+    except ValidationError as e:
+        raise HTTPException(status_code=502, detail=f"The model's reply did not match the schema: {e}")
+
+    usage = completion.usage
+    return AskResult(
+        answer=parsed.answer,
+        follow_up_questions=parsed.follow_up_questions[:3],
+        model=completion.model,
+        tokens_used=usage.total_tokens,
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
+        cost_usd=cost_usd(completion.model, usage),
+    )
+
+
+@app.post("/ask", responses={200: {"model": AskResult, "description": 'JSON when "stream": false'}})
+async def ask(req: AskRequest):
+    """Answer with a structured reply (AskResponse) plus token usage and cost.
+
+    With "stream": false, returns one AskResult JSON object.
+    With "stream": true (default), streams newline-delimited JSON events:
       {"type": "answer_delta", "text": "..."}       many, as the answer streams
       {"type": "follow_ups", "questions": [...]}    once, after the answer
-      {"type": "done", "response": {...AskResponse}} once, the validated result
+      {"type": "done", "response": {...}, "tokens_used": N, "cost_usd": X}
       {"type": "error", "message": "..."}           instead of the above, on failure
     """
     client = get_client()
     messages = [{"role": "system", "content": SYSTEM_PROMPT}] + [
-        m.model_dump() for m in req.messages
+        m.model_dump(include={"role", "content"}) for m in req.messages
     ]
 
     create_kwargs = {
@@ -206,17 +304,29 @@ async def ask(req: AskRequest):
         "messages": messages,
         "max_completion_tokens": MAX_COMPLETION_TOKENS,
         "response_format": ASK_RESPONSE_FORMAT,
-        "stream": True,
     }
+
+    if not req.stream:
+        return await _ask_once(client, create_kwargs)
+
+    # The final stream chunk then carries token usage (with empty choices).
+    create_kwargs["stream"] = True
+    create_kwargs["stream_options"] = {"include_usage": True}
 
     class Reply:
         def __init__(self) -> None:
             self.parser = AnswerParser()
             self.refusal = ""
             self.finish_reason: str | None = None
+            self.usage = None
+            self.model = create_kwargs["model"]
 
         def feed(self, chunk) -> str:
             """Record one chunk; return any new answer text it produced."""
+            if getattr(chunk, "model", None):
+                self.model = chunk.model
+            if getattr(chunk, "usage", None):
+                self.usage = chunk.usage
             if not chunk.choices:
                 return ""
             choice = chunk.choices[0]
@@ -282,7 +392,11 @@ async def ask(req: AskRequest):
             yield ndjson(AnswerDeltaEvent(text=result.answer[len(reply.parser.sent):]))
         result.follow_up_questions = result.follow_up_questions[:3]
         yield ndjson(FollowUpsEvent(questions=result.follow_up_questions))
-        yield ndjson(DoneEvent(response=result))
+        yield ndjson(DoneEvent(
+            response=result,
+            tokens_used=reply.usage.total_tokens if reply.usage else None,
+            cost_usd=cost_usd(reply.model, reply.usage),
+        ))
 
     return StreamingResponse(
         generate(),

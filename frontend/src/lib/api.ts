@@ -17,7 +17,7 @@ export interface AskResponse {
 export type StreamEvent =
   | { type: "answer_delta"; text: string }
   | { type: "follow_ups"; questions: string[] }
-  | { type: "done"; response: AskResponse }
+  | { type: "done"; response: AskResponse; tokens_used: number | null; cost_usd: number | null }
   | { type: "error"; message: string };
 
 export interface StreamHandlers {
