@@ -1,0 +1,37 @@
+# Apply at https://dashboard.render.com/blueprints
+# Render prompts for OPENAI_API_KEY on the API service. Do not commit that key.
+services:
+  - type: web
+    name: jyothsna137-agenticai-api
+    runtime: python
+    plan: free
+    region: singapore
+    branch: feature
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: ALLOWED_ORIGINS
+        value: https://jyothsna137-agenticai-web.onrender.com
+
+  - type: web
+    name: jyothsna137-agenticai-web
+    runtime: node
+    plan: free
+    region: singapore
+    branch: feature
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: "22.14.0"
+      - key: NEXT_PUBLIC_API_URL
+        value: https://jyothsna137-agenticai-api.onrender.com

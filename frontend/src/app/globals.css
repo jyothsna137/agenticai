@@ -1,0 +1,45 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-main: #212121;
+  --color-sidebar: #171717;
+  --color-composer: #303030;
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+html,
+body {
+  background: #212121;
+  color: #ececec;
+  font-family: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+}
+
+/* Markdown styles for assistant replies */
+.markdown > * + * { margin-top: 0.9em; }
+.markdown h1 { font-size: 1.5em; font-weight: 600; }
+.markdown h2 { font-size: 1.3em; font-weight: 600; }
+.markdown h3 { font-size: 1.1em; font-weight: 600; }
+.markdown ul { list-style: disc; padding-left: 1.5em; }
+.markdown ol { list-style: decimal; padding-left: 1.5em; }
+.markdown li + li { margin-top: 0.3em; }
+.markdown a { color: #7ab7ff; text-decoration: underline; }
+.markdown strong { font-weight: 600; }
+.markdown blockquote { border-left: 3px solid #555; padding-left: 1em; color: #bbb; }
+.markdown code {
+  font-family: var(--font-geist-mono), ui-monospace, monospace;
+  font-size: 0.875em;
+  background: #2f2f2f;
+  border-radius: 6px;
+  padding: 0.15em 0.35em;
+}
+.markdown pre {
+  background: #0d0d0d;
+  border-radius: 12px;
+  padding: 1em;
+  overflow-x: auto;
+}
+.markdown pre code { background: transparent; padding: 0; font-size: 0.85em; }
+.markdown table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; }
+.markdown th, .markdown td { border: 1px solid #444; padding: 0.4em 0.7em; text-align: left; }
+.markdown hr { border-color: #444; }
